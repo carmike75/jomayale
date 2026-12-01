@@ -104,11 +104,8 @@
     <input id="pinInput" class="field" type="password" inputmode="numeric" placeholder="••••" maxlength="6" autocomplete="off">
     <button class="btn" onclick="doLogin()">Log in</button>
     <div class="err" id="loginErr"></div>
-    <div class="pinHint">
-      <b>Accounts:</b><br>
-      Owner - Kap Janz &nbsp;· PIN <b>1111</b><br>
-      Cashier - Jocelyn &nbsp;· PIN <b>2222</b>
-    </div>
+    <button id="retryCloudBtn" class="btn ghost hidden" onclick="boot()">Retry cloud connection</button>
+    <div class="pinHint"><b>Accounts:</b> Choose your saved account above and enter your assigned PIN.</div>
   </div>
 </div>
 
@@ -172,7 +169,7 @@
       </div>
       <div id="truckFields">
         <label>Truck</label>
-        <select id="saleTruck" class="field" onchange="showTruckCrew(); fillStorePicker()"></select>
+        <select id="saleTruck" class="field" onchange="showTruckCrew(); fillStorePicker(); renderCart()"></select>
         <div class="crew" id="crewInfo"></div>
       </div>
       <label>Store / Customer</label>
@@ -203,6 +200,12 @@
 
     <div class="card">
       <h2>Current order <span id="cartStoreName" class="muted"></span></h2>
+      <div id="draftTools" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+        <button class="btn ghost small" onclick="exportOrderDraft()">Save draft</button>
+        <button class="btn ghost small" onclick="document.getElementById('draftFile').click()">Recover draft</button>
+        <input id="draftFile" type="file" accept=".json,application/json" class="hidden" onchange="importOrderDraft(this)">
+      </div>
+      <p id="draftStockNotice" class="warn hidden" style="margin-bottom:10px"></p>
       <div id="oldBalanceBanner"></div>
       <div id="cartList"><div class="empty">No items added yet.</div></div>
       <div id="orderDiscountArea" class="hidden" style="margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:12px;background:#fbfaf6">
@@ -501,6 +504,70 @@ let editingTruck = -1;
 let promoType = 'discount';
 let cart = [];
 let cartStore = '';
+let recoveredDraft=false;
+let completingOrder=false;
+function availableForSale(code){
+  const prod=products.find(p=>p.code===code);
+  if(!prod) return 0;
+  if(saleMode==='walkin') return prod.stock;
+  const truck=trucks[parseInt(document.getElementById('saleTruck').value)];
+  return truck?truckOnHandFor(truck.name,code):0;
+}
+function cartStockIssue(){
+  const totals=new Map();
+  for(const line of cart) totals.set(line.product,(totals.get(line.product)||0)+line.totalCases);
+  for(const [code,qty] of totals){
+    if(!products.some(p=>p.code===code)) return code+' is missing from the product list.';
+    const available=availableForSale(code);
+    if(qty>available) return code+': needs '+qty+' cases; only '+available+' available.';
+  }
+  return '';
+}
+function exportOrderDraft(){
+  if(!current||!cart.length){ toast('Add products to an order first'); return; }
+  const d=orderDiscountDetails();
+  if(d.error){ toast(d.error); return; }
+  const draft={app:'JOMAYALE',status:'draft',customer:cartStore,saleMode,
+    truck:saleMode==='truck'?trucks[parseInt(document.getElementById('saleTruck').value)]?.name:null,
+    lines:cart.map(l=>({product:l.product,cases:l.qty,price_per_case_php:l.unitPrice,free_cases:l.freeCases||0,line_total_php:l.amount})),
+    subtotal_php:d.subtotal,discount_php:d.discount,final_total_php:d.total,
+    notes:'Draft only. Not a completed sale, and does not deduct stock.'};
+  const blob=new Blob([JSON.stringify(draft,null,2)],{type:'application/json'});
+  const url=URL.createObjectURL(blob); const a=document.createElement('a');
+  a.href=url; a.download='JOMAYALE-order-draft-'+Date.now()+'.json'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url),1000);
+  toast('Draft saved');
+}
+async function importOrderDraft(input){
+  const file=input.files?.[0]; input.value='';
+  if(!current||!file) return;
+  try{
+    const data=JSON.parse(await file.text());
+    if(data.app!=='JOMAYALE'||!String(data.status||'').startsWith('draft')||typeof data.customer!=='string'||!data.customer.trim()||!Array.isArray(data.lines)||!data.lines.length) throw new Error('Not a valid JOMAYALE draft');
+    const imported=data.lines.map(l=>{
+      const pi=products.findIndex(p=>p.code===l.product);
+      const qty=Number(l.cases),unitPrice=Number(l.price_per_case_php),freeCases=Number(l.free_cases||0);
+      if(pi<0||!Number.isInteger(qty)||qty<=0||!Number.isFinite(unitPrice)||unitPrice<0||!Number.isInteger(freeCases)||freeCases<0) throw new Error('Invalid or unknown product: '+l.product);
+      return {pi,product:products[pi].code,qty,unitPrice,freeCases,totalCases:qty+freeCases,amount:unitPrice*qty,promoLabel:'Recovered draft price',customPrice:unitPrice};
+    });
+    if(cart.length&&!confirm('Replace the current unsaved order with this draft?')) return;
+    // A screenshot-confirmed draft has no confirmed sale type or truck.
+    // Keep the currently selected mode unless the source explicitly specifies one.
+    if(data.saleMode==='truck'&&trucks.some(t=>t.name===data.truck)){ saleMode='truck'; }
+    else if(data.saleMode==='walkin') saleMode='walkin';
+    cart=imported; cartStore=data.customer.trim(); recoveredDraft=true;
+    resetOrderDiscount();
+    const disc=Number(data.discount_php||0);
+    if(Number.isInteger(disc)&&disc>=0&&disc<cartSubtotalAmount()) document.getElementById('orderDiscountValue').value=String(disc);
+    setPayMode('full'); document.getElementById('collectOld').value='';
+    document.getElementById('segTruck').classList.toggle('on',saleMode==='truck');
+    document.getElementById('segWalk').classList.toggle('on',saleMode==='walkin');
+    document.getElementById('truckFields').classList.toggle('hidden',saleMode!=='truck');
+    fillStorePicker();
+    if(saleMode==='truck'&&data.truck){ const index=trucks.findIndex(t=>t.name===data.truck); if(index>=0) document.getElementById('saleTruck').value=String(index); }
+    document.getElementById('storePicker').value=cartStore;
+    renderCart(); toast('Draft recovered — no stock or sales changed');
+  }catch(e){ toast('Cannot recover draft: '+e.message); }
+}
 let loadMode = 'load';
 let payMode = 'full';
 let reportMode = 'daily';
@@ -782,6 +849,7 @@ async function doLogin(){
   const pin=document.getElementById('pinInput').value.trim();
   const err=document.getElementById('loginErr');
   const person=people.find(p=>p.name===name);
+  if(!cloudReady){ err.textContent='Cloud unavailable. Retry the connection first.'; return; }
   if(!person){ err.textContent='Please choose a user.'; return; }
   // Lockout check — the owner account is exempt (no one above them to unlock it)
   if(person.role!=='owner' && person.lockedUntil && new Date(person.lockedUntil) > new Date()){
@@ -810,11 +878,13 @@ async function doLogin(){
   current=person; err.textContent=''; document.getElementById('pinInput').value='';
   // Pull the latest data from the cloud so we never show a stale/empty screen
   err.textContent='Loading…';
-  try{ await loadAll(); }catch(e){ console.error(e); }
+  if(!await loadAll()){ current=null; err.textContent='Cloud unavailable. Retry the connection.'; document.getElementById('retryCloudBtn').classList.remove('hidden'); return; }
   err.textContent='';
   logAction('Logged in'); persist('activity'); showApp(); toast('Welcome, '+person.name.split(' ')[0]+'!');
 }
 function doLogout(){
+  if(cart.length&&!confirm('You have an unsaved order. Save the draft before logging out. Discard it and log out?')) return;
+  cart=[]; cartStore=''; recoveredDraft=false;
   logAction('Logged out'); persist('activity'); current=null; resetOrderDiscount();
   document.getElementById('appView').classList.add('hidden');
   document.getElementById('loginView').classList.remove('hidden'); fillUserSelect();
@@ -1150,6 +1220,7 @@ function fillSelects(){
   const ts=document.getElementById('saleTruck');
   const agent = current && current.role==='agent';
   if(ts){
+    const previousTruck=ts.options[ts.selectedIndex]?.textContent;
     if(agent){
       // agent only sees their own truck, and it's locked
       const myIdx=trucks.findIndex(t=>t.agent===current.agentName);
@@ -1159,16 +1230,19 @@ function fillSelects(){
     } else {
       ts.innerHTML=trucks.map((t,i)=>`<option value="${i}">${t.name}${t.agent?' — '+t.agent:''}</option>`).join('');
       ts.disabled=false;
+      const old=[...ts.options].find(o=>o.textContent===previousTruck); if(old) ts.value=old.value;
     }
   }
   const rc=document.getElementById('saleReceiver');
   if(rc){
+    const previousReceiver=rc.value;
     if(agent){
       // agent receives their own money by default; still selectable among people if needed, but default to self
       rc.innerHTML=people.map(p=>`<option value="${p.name}"${p.name===current.name?' selected':''}>${p.name}</option>`).join('');
     } else {
       rc.innerHTML=people.map(p=>`<option value="${p.name}">${p.name}</option>`).join('');
     }
+    if([...rc.options].some(o=>o.value===previousReceiver)) rc.value=previousReceiver;
   }
   const pp=document.getElementById('promoProduct');
   if(pp) pp.innerHTML=products.map((p,i)=>`<option value="${i}">${p.code}</option>`).join('');
@@ -1184,6 +1258,7 @@ function fillSelects(){
 
 function fillStorePicker(){
   const sp=document.getElementById('storePicker'); if(!sp) return;
+  const previous=sp.value;
   // If a truck/route is currently selected, show its own stores first —
   // handy for spotting a nearby store worth a drop-by on this route.
   const ti=parseInt(document.getElementById('saleTruck')?.value);
@@ -1196,6 +1271,7 @@ function fillStorePicker(){
     + (mine.length ? `<optgroup label="${saleMode==='walkin'?'Walk-in customers':'On this route'}">${mine.map(opt).join('')}</optgroup>` : '')
     + `<optgroup label="${mine.length?'Other stores':'Saved stores'}">${rest.map(opt).join('')}</optgroup>`
     + `<option value="__new__">＋ Add a new store / customer</option>`;
+  if([...sp.options].some(o=>o.value===previous)) sp.value=previous;
 }
 function onStorePick(){
   const sp=document.getElementById('storePicker');
@@ -1279,13 +1355,16 @@ function showTruckCrew(){
   el.innerHTML = `Agent: <b>${t.agent||'—'}</b> · Driver: <b>${t.driver||'—'}</b> · Assistant: <b>${t.assistant||'—'}</b>${t.route?' · Route: '+t.route:''}`;
 }
 function setSaleMode(m){
-  if(cart.length){ if(!confirm('Switching will clear the current unsaved order. Continue?')){ return; } }
-  saleMode=m; cart=[]; cartStore=''; resetOrderDiscount();
+  if(m===saleMode) return;
+  if(cart.length&&!recoveredDraft){ if(!confirm('Switching will clear the current unsaved order. Continue?')) return; }
+  saleMode=m;
+  if(!recoveredDraft){ cart=[]; cartStore=''; resetOrderDiscount(); }
+  setPayMode('full'); document.getElementById('collectOld').value='';
   fillStorePicker();
   document.getElementById('segTruck').classList.toggle('on',m==='truck');
   document.getElementById('segWalk').classList.toggle('on',m==='walkin');
   document.getElementById('truckFields').classList.toggle('hidden',m!=='truck');
-  document.getElementById('storePicker').value='';
+  document.getElementById('storePicker').value=recoveredDraft?cartStore:'';
   document.getElementById('newStoreArea').classList.add('hidden');
   document.getElementById('newStoreName').value='';
   renderCart();
@@ -1297,7 +1376,7 @@ function renderHome(){
   const total=todaySales.reduce((a,s)=>a+s.amount,0);
   const walk=todaySales.filter(s=>s.type==='walkin').reduce((a,s)=>a+s.amount,0);
   document.getElementById('statSales').textContent=Number(total).toLocaleString('en-PH');
-  document.getElementById('statTxns').textContent=todaySales.length;
+  document.getElementById('statTxns').textContent=new Set(todaySales.map(s=>s.orderId||s.id)).size;
   document.getElementById('statWalk').textContent=Number(walk).toLocaleString('en-PH');
   document.getElementById('statLow').textContent=products.filter(p=>p.stock<=10).length;
   renderHomeWeeklyChart();
@@ -1356,7 +1435,7 @@ function startNewDay(){
   // return-then-reload cycle every single day.
   verifications = verifications.filter(v=>v.day!==tKey);
   // clear any open cart
-  cart=[]; cartStore=''; resetOrderDiscount();
+  cart=[]; cartStore=''; recoveredDraft=false; resetOrderDiscount();
   // allow these tables to be emptied on purpose during new-day reset
   allowEmptySync={verifications:true, sales:true};
   logAction(`Started a new day — archived today's sales for a fresh dashboard`);
@@ -1393,11 +1472,13 @@ function addToCart(){
   const pi=parseInt(document.getElementById('saleProduct').value);
   const qty=parseInt(document.getElementById('saleQty').value);
   const prod=products[pi];
+  if(!prod){ toast('Choose a product'); return; }
   if(!qty||qty<1){ toast('Enter number of cases'); return; }
   const line=computeLine(prod,qty);
   // check stock against what's already in cart for this product
-  const already=cart.filter(c=>c.pi===pi).reduce((a,c)=>a+c.totalCases,0);
-  if(line.totalCases+already>prod.stock){ toast(`Not enough stock. Only ${prod.stock-already} left for ${prod.code}`); return; }
+  const already=cart.filter(c=>c.product===prod.code).reduce((a,c)=>a+c.totalCases,0);
+  const available=availableForSale(prod.code);
+  if(line.totalCases+already>available){ toast(`Not enough stock. Only ${Math.max(0,available-already)} left for ${prod.code}`); return; }
   cart.push({ pi, product:prod.code, qty, ...line });
   document.getElementById('saleQty').value='';
   showSalePromo(); renderCart();
@@ -1406,6 +1487,9 @@ function addToCart(){
 
 function editCartLine(idx){
   const line=cart[idx];
+  if(!line) return;
+  line.pi=products.findIndex(p=>p.code===line.product);
+  if(line.pi<0){ toast('Product no longer exists'); return; }
   const choice=prompt(
     `Edit "${line.product}" (${line.qty} cases):\n\n`+
     `Type 1 = change number of cases\n`+
@@ -1422,8 +1506,8 @@ function editCartLine(idx){
     if(!q||q<1){ toast('Enter a valid number'); return; }
     const prod=products[line.pi];
     const recomputed=computeLine(prod,q,line.customPrice);
-    const otherSame=cart.filter((cc,i)=>i!==idx && cc.pi===line.pi).reduce((a,cc)=>a+cc.totalCases,0);
-    if(recomputed.totalCases+otherSame>prod.stock){ toast(`Not enough stock. Only ${prod.stock-otherSame} left`); return; }
+    const otherSame=cart.filter((cc,i)=>i!==idx && cc.product===line.product).reduce((a,cc)=>a+cc.totalCases,0);
+    if(recomputed.totalCases+otherSame>availableForSale(prod.code)){ toast(`Not enough stock. Only ${Math.max(0,availableForSale(prod.code)-otherSame)} left`); return; }
     cart[idx]={ pi:line.pi, product:line.product, qty:q, ...recomputed };
     renderCart(); toast('Cases updated');
 
@@ -1435,8 +1519,8 @@ function editCartLine(idx){
     if(!(pidx>=0 && pidx<products.length)){ toast('Invalid product number'); return; }
     const prod=products[pidx];
     const recomputed=computeLine(prod,line.qty); // fresh promo for new product, drop custom price
-    const otherSame=cart.filter((cc,i)=>i!==idx && cc.pi===pidx).reduce((a,cc)=>a+cc.totalCases,0);
-    if(recomputed.totalCases+otherSame>prod.stock){ toast(`Not enough stock of ${prod.code}. Only ${prod.stock-otherSame} left`); return; }
+    const otherSame=cart.filter((cc,i)=>i!==idx && cc.product===prod.code).reduce((a,cc)=>a+cc.totalCases,0);
+    if(recomputed.totalCases+otherSame>availableForSale(prod.code)){ toast(`Not enough stock of ${prod.code}. Only ${Math.max(0,availableForSale(prod.code)-otherSame)} left`); return; }
     cart[idx]={ pi:pidx, product:prod.code, qty:line.qty, ...recomputed };
     renderCart(); toast('Product changed');
 
@@ -1455,12 +1539,12 @@ function editCartLine(idx){
 }
 function removeCartLine(idx){
   cart.splice(idx,1);
-  if(!cart.length){ cartStore=''; resetOrderDiscount(); }
+  if(!cart.length){ cartStore=''; recoveredDraft=false; resetOrderDiscount(); }
   renderCart();
 }
 function cancelCart(){
   if(cart.length && !confirm('Cancel this whole order?')) return;
-  cart=[]; cartStore=''; resetOrderDiscount(); renderCart(); toast('Order cancelled');
+  cart=[]; cartStore=''; recoveredDraft=false; resetOrderDiscount(); renderCart(); toast('Order cancelled');
 }
 
 function setPayMode(m){
@@ -1514,8 +1598,14 @@ function updateOrderDiscount(){
   document.getElementById('orderDiscountError').textContent=d.error;
   document.getElementById('orderDiscountValue').setAttribute('aria-invalid',d.error?'true':'false');
   const complete=document.getElementById('completeBtn');
-  complete.disabled=!!d.error;
-  complete.style.opacity=d.error?'0.5':'';
+  const stockIssue=cartStockIssue();
+  const draftNotice=document.getElementById('draftStockNotice');
+  if(draftNotice){
+    draftNotice.textContent=(recoveredDraft?'Recovered draft only. Confirm sale mode, truck and payment before completing. ':'')+(stockIssue?'Stock check: '+stockIssue:'');
+    draftNotice.classList.toggle('hidden',!recoveredDraft&&!stockIssue);
+  }
+  complete.disabled=!!(d.error||stockIssue||completingOrder||!cloudReady);
+  complete.style.opacity=complete.disabled?'0.5':'';
   showPaySummary();
 }
 // Allocate the order discount proportionally across sale lines. This ensures
@@ -1548,13 +1638,16 @@ function showPaySummary(){
       : `<div style="display:flex;justify-content:space-between;font-size:14px"><span>New balance (utang)</span><b class="amount" style="color:var(--danger)">${peso(bal)}</b></div>`;
   }
 }
-function completeOrder(){
+async function completeOrder(){
+  if(completingOrder) return;
+  if(!cloudReady||syncFailed){ toast('Cloud not ready. Save the draft and retry after reconnecting.'); return; }
   if(!cart.length){ toast('Add at least one product'); return; }
   const store=cartStore;
   const receiver=document.getElementById('saleReceiver').value;
   let truckName='—', agent='Walk-in', type='walkin';
   if(saleMode==='truck'){
     const ti=parseInt(document.getElementById('saleTruck').value); const t=trucks[ti];
+    if(!t){ toast('Choose a saved truck'); return; }
     truckName=t.name; agent=t.agent||'(no agent set)'; type='truck';
     // route sales require a confirmed load before leaving
     if(!isLoadVerified(truckName)){
@@ -1562,16 +1655,11 @@ function completeOrder(){
       return;
     }
   }
-  // final stock check + commit
-  for(const line of cart){
-    const prod=products[line.pi];
-    if(type==='truck'){
-      const onHand=truckOnHandFor(truckName, prod.code);
-      if(line.totalCases>onHand){ toast(`Not enough ${prod.code} on this truck — only ${onHand} left. Load more or adjust the order.`); return; }
-    } else {
-      if(line.totalCases>prod.stock){ toast(`Stock changed — not enough ${prod.code} in the warehouse. Fix the order.`); return; }
-    }
-  }
+  // Recheck aggregate quantities by product (including duplicate lines and freebies).
+  const stockIssue=cartStockIssue();
+  if(stockIssue){ toast(stockIssue); return; }
+  if(!receiver){ toast('Choose who received the money'); return; }
+  for(const line of cart) line.pi=products.findIndex(p=>p.code===line.product);
   const discountDetails=orderDiscountDetails();
   if(discountDetails.error){ toast(discountDetails.error); return; }
   const orderTotal=discountDetails.total;
@@ -1587,11 +1675,13 @@ function completeOrder(){
   if(type==='truck'){
     const oldOwed=outstandingFor(agent,store);
     collectedOld=parseFloat(document.getElementById('collectOld').value)||0;
+    if(collectedOld<0 || !Number.isFinite(collectedOld)){ toast('Enter a valid old-balance amount'); return; }
     if(collectedOld>oldOwed){ toast(`Old balance is only ${peso(oldOwed)} — collect that or less`); return; }
     collectedOld=Math.round(collectedOld);
   }
 
-  const orderId='ORD'+Date.now();
+  completingOrder=true; updateOrderDiscount();
+  const orderId='ORD'+Date.now()+'-'+Math.random().toString(36).slice(2,8);
   // attach payment info to the FIRST line so per-order totals aren't double counted
   cart.forEach((line,idx)=>{
     const prod=products[line.pi];
@@ -1614,15 +1704,16 @@ function completeOrder(){
   }
   const discountNote=discountDetails.discount>0 ? ` (subtotal ${peso(discountDetails.subtotal)}, bulk discount ${peso(discountDetails.discount)})`:'';
   logAction(`Completed order for ${store} — ${cart.length} item(s), ${peso(orderTotal)}${discountNote} — ${tag}, money to ${receiver}${payNote}`);
-  cart=[]; cartStore=''; resetOrderDiscount();
+  cart=[]; cartStore=''; recoveredDraft=false; resetOrderDiscount();
   document.getElementById('storePicker').value='';
   document.getElementById('newStoreArea').classList.add('hidden');
   document.getElementById('newStoreName').value='';
   // reset pay UI
   setPayMode('full');
   const co=document.getElementById('collectOld'); if(co) co.value='';
-  persist(['sales','products','stores','activity']); renderAll();
-  toast('Order completed: '+peso(orderTotal));
+  const saved=await persist(['sales','products','stores','activity']);
+  completingOrder=false; renderAll();
+  toast(saved?'Order completed: '+peso(orderTotal):'Order not fully saved. Download the data backup before closing.');
 }
 
 function renderCart(){
@@ -1703,7 +1794,7 @@ function renderAgents(){
     return `<div class="agentBlock">
       <div class="head"><div class="nm">${ag} <span class="pill truck">${truckName}</span></div><div class="amount">${peso(tot)}</div></div>
       ${rows.map(s=>{
-        const isFirst = s.orderId && !seen[s.orderId] && (seen[s.orderId]=true);
+        const isFirst = (s.orderTotal>0 || s.balance>0 || s.collectedOld>0) && !seen[s.orderId] && (seen[s.orderId]=true);
         let payTag='';
         if(isFirst && (s.balance||0)>0) payTag=` <span class="pill low">utang ${peso(s.balance)}</span>`;
         else if(isFirst && s.orderTotal>0) payTag=` <span class="pill ok">paid</span>`;
@@ -1733,7 +1824,8 @@ function renderStoreRoutes(){
     if(!canEdit){
       return `<div class="listItem"><div><b>${s.name}</b></div><div class="muted"> ${customerRouteLabel(s.truck)}</div></div>`;
     }
-    const opts=`<option value="" ${!s.truck?'selected':''}>Unassigned</option><option value="${WALKIN_ROUTE}" ${s.truck===WALKIN_ROUTE?'selected':''}>Walk-in (warehouse)</option>`+trucks.map(t=>`<option value="${t.name}" ${s.truck===t.name?'selected':''}>${t.name}${t.agent?' — '+t.agent:''}</option>`).join('');
+    const missing=s.truck&&s.truck!==WALKIN_ROUTE&&!trucks.some(t=>t.name===s.truck);
+    const opts=`<option value="" ${!s.truck?'selected':''}>Unassigned</option><option value="${WALKIN_ROUTE}" ${s.truck===WALKIN_ROUTE?'selected':''}>Walk-in (warehouse)</option>`+(missing?`<option value="${s.truck}" selected disabled>${s.truck} (route needs verification)</option>`:'')+trucks.map(t=>`<option value="${t.name}" ${s.truck===t.name?'selected':''}>${t.name}${t.agent?' — '+t.agent:''}</option>`).join('');
     return `<div class="listItem">
       <div style="flex:1"><b>${s.name}</b></div>
       <select class="field" style="flex:1;max-width:220px" onchange="reassignStoreRoute(${idx}, this.value)">${opts}</select>
@@ -1921,7 +2013,7 @@ function renderReports(){
   document.getElementById('reportSummary').innerHTML=`
     <div class="statGrid">
       <div class="stat"><div class="lbl">Total sales</div><div class="val">${peso(total)}</div></div>
-      <div class="stat"><div class="lbl">Transactions</div><div class="val">${list.length}</div></div>
+      <div class="stat"><div class="lbl">Transactions</div><div class="val"> ${new Set(list.map(s=>s.orderId||s.id)).size}</div></div>
       <div class="stat"><div class="lbl">Cases sold</div><div class="val">${cases}</div></div>
       <div class="stat"><div class="lbl">Products moved</div><div class="val">${new Set(list.map(s=>s.product)).size}</div></div>
     </div>`;
@@ -2232,10 +2324,13 @@ function removePerson(i){
 async function boot(){
   const sel=document.getElementById('userSelect');
   if(sel) sel.innerHTML='<option>Loading…</option>';
+  document.getElementById('retryCloudBtn').classList.add('hidden');
+  document.getElementById('loginErr').textContent='';
   // Existing business data is authoritative. No seed, deduplication,
   // automatic rename, stock reset or other writes on startup.
   if(!await loadAll()){
     if(sel) sel.innerHTML='<option>Cloud unavailable</option>';
+    document.getElementById('retryCloudBtn').classList.remove('hidden');
     document.getElementById('loginErr').textContent='Cannot load saved JOMAYALE data. Check the database connection and refresh; no data has been reset.';
     return;
   }
