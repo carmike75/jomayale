@@ -1,0 +1,23 @@
+{
+  "app": "JOMAYALE",
+  "source": "User screenshot of Agents > Customers & routes",
+  "recorded_on": "2026-12-01",
+  "customers": [
+    {
+      "name": "7Evelyn",
+      "assignment": "JM2",
+      "agent": "Alo"
+    },
+    {
+      "name": "Donabel Store",
+      "assignment": null,
+      "status": "Unassigned"
+    },
+    {
+      "name": "Pareng Hayb",
+      "assignment": null,
+      "status": "Unassigned"
+    }
+  ],
+  "notes": "Assignments transcribed as displayed, not changed. JM2 and Alo are visible; full truck details and other truck names are not confirmed."
+}
