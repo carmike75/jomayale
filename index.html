@@ -132,6 +132,10 @@
     <button data-tab="people" id="peopleTab" onclick="switchTab('people')">People</button>
   </div>
 
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 18px;background:var(--soft);border-bottom:1px solid var(--line)">
+    <span id="lastCloudSync" class="muted" role="status">Connecting to cloud…</span>
+    <button class="btn ghost small" style="white-space:nowrap" onclick="refreshCloudNow()">Refresh data</button>
+  </div>
   <div id="cloudSaveStatus" role="alert" class="warn hidden" style="margin:10px 18px 0"></div>
   <div class="page" id="page-home">
     <div class="card">
@@ -574,6 +578,16 @@ let reportMode = 'daily';
 let reportAnchor = new Date();
 let cloudReady = false;
 let syncing = false;
+let dataRevision=0;
+let readGeneration=0;
+let refreshInFlight=false;
+let realtimeStarted=false;
+let refreshRequested=false;
+function showLastSync(label){
+  const e=document.getElementById('lastCloudSync');
+  if(e) e.textContent=label;
+}
+function showSynced(){ showLastSync('Cloud synced · '+new Date().toLocaleTimeString('en-PH',{hour:'numeric',minute:'2-digit',second:'2-digit'})); }
 let loadedSnapshot = false;
 let syncQueue=Promise.resolve();
 let queuedSaves=0;
@@ -682,20 +696,22 @@ async function readTable(name){
 }
 async function loadAll(){
   if(syncFailed || syncing) return false;
+  const revision=dataRevision, generation=++readGeneration;
   try{
     const names=Object.keys(tableSpecs);
     const data=await Promise.all(names.map(readTable));
     // Apply only when all tables were read successfully. Never treat a
     // connection error as an empty database or overwrite good local data.
-    if(syncing || syncFailed) return false;
+    if(syncing || syncFailed || revision!==dataRevision || generation!==readGeneration) return false;
     const mapped=Object.fromEntries(names.map((n,i)=>[n,tableSpecs[n][1](data[i])]));
     ({people,products,trucks,loads,verifications,stores,activity,promos,sales}=mapped);
     names.forEach(n=>{savedRows[n]=new Map(mapped[n].map(r=>[r.id,tableSpecs[n][2](r)]));});
-    cloudReady=true; loadedSnapshot=true; setCloudStatus('');
+    cloudReady=true; loadedSnapshot=true; setCloudStatus(''); showSynced();
     return true;
   } catch(e){
+    if(syncing||syncFailed||revision!==dataRevision||generation!==readGeneration) return false;
     console.error('JOMAYALE read failed:', e);
-    cloudReady=false;
+    cloudReady=false; showLastSync('Cloud offline · last loaded data');
     setCloudStatus('Cloud data could not be loaded. Changes cannot be saved until the connection is restored.');
     return false;
   }
@@ -748,12 +764,14 @@ async function syncTable(name){
   }
 }
 function persist(which){
+  dataRevision++;
   if(!cloudReady || syncFailed){
+    syncFailed=true; showLastSync('Unsaved local changes — backup required');
     setCloudStatus('NOT SAVED: cloud connection unavailable. Download a backup before refreshing or closing.');
     return Promise.resolve(false);
   }
   const tables=!which?Object.keys(tableSpecs):Array.isArray(which)?which:[which];
-  queuedSaves++; syncing=true;
+  queuedSaves++; syncing=true; showLastSync('Saving to cloud…');
   setCloudStatus('Saving changes to cloud…');
   syncQueue=syncQueue.then(async()=>{
     try{
@@ -762,12 +780,12 @@ function persist(which){
       return true;
     }catch(e){
       console.error('JOMAYALE save stopped:',e);
-      syncFailed=true; cloudReady=false;
+      syncFailed=true; cloudReady=false; showLastSync('Unsaved local changes — backup required');
       setCloudStatus('NOT FULLY SAVED: a cloud write failed or another device changed the same record. Download a backup before refreshing.');
       return false;
     }finally{
       queuedSaves--;
-      if(!queuedSaves){ syncing=false; if(!syncFailed && cloudReady) setCloudStatus(''); }
+      if(!queuedSaves){ syncing=false; if(!syncFailed && cloudReady){ setCloudStatus(''); showSynced(); requestRefresh(); } }
     }
   });
   return syncQueue;
@@ -788,26 +806,44 @@ async function downloadSimulationBackup(){
   document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url),1000);
   document.getElementById('backupStatus').textContent=products.length+' products, '+stores.length+' stores, '+trucks.length+' trucks, '+loads.length+' loading records, '+sales.length+' sales lines exported. '+backup.cloudSyncStatus+'.';
 }
-// Realtime: when ANY table changes (from any phone), reload + redraw
+// All devices use one database. Realtime changes are supplemented by
+// periodic and foreground refreshes because mobile browsers can suspend sockets.
+let cloudRefreshTimer=null;
+function requestRefresh(delay=900){
+  refreshRequested=true;
+  clearTimeout(cloudRefreshTimer);
+  cloudRefreshTimer=setTimeout(()=>refreshCloud(false),delay);
+}
+async function refreshCloud(manual=false){
+  if(syncFailed){ if(manual) toast('Back up unsaved changes before refreshing.'); return false; }
+  if(syncing || refreshInFlight){ requestRefresh(1500); return false; }
+  const a=document.activeElement;
+  const isTyping=a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA')&&a.value;
+  if(!manual && (!current || document.visibilityState==='hidden' || document.getElementById('appView').classList.contains('hidden'))) return false;
+  if(!manual && isTyping){ requestRefresh(1500); return false; }
+  refreshInFlight=true; refreshRequested=false;
+  try{
+    const ok=await loadAll();
+    if(ok && current){ renderAll(); if(manual) toast('Latest cloud records loaded'); }
+    else if(manual) toast('Could not refresh cloud records');
+    return ok;
+  }finally{
+    refreshInFlight=false;
+    if(refreshRequested) requestRefresh(900);
+  }
+}
+async function refreshCloudNow(){ return refreshCloud(true); }
 function startRealtime(){
-  let pending=null;
-  const runReload=async ()=>{
-    // If the person is actively typing (a text/number field is focused),
-    // wait rather than yank their input away mid-edit — try again shortly.
-    const a=document.activeElement;
-    const isTyping = a && (a.tagName==='INPUT' || a.tagName==='TEXTAREA') && a.value;
-    if(isTyping){ pending=setTimeout(runReload, 1500); return; }
-    if(syncing || syncFailed) return;
-    if(await loadAll()){ if(current) renderAll(); }
-  };
+  if(realtimeStarted) return;
+  realtimeStarted=true;
   sb.channel('jomayale-all')
-    .on('postgres_changes',{event:'*',schema:'public'}, ()=>{
-      // Debounce — batch rapid-fire changes (e.g. several sales logged in a
-      // row) into a single reload instead of reloading on every single one.
-      clearTimeout(pending);
-      pending=setTimeout(runReload, 900);
-    })
-    .subscribe();
+    .on('postgres_changes',{event:'*',schema:'public'},()=>requestRefresh())
+    .subscribe(status=>{ if(status==='SUBSCRIBED') requestRefresh(); });
+  // Recover a missed socket event (for example after a phone is suspended).
+  setInterval(()=>{ if(current&&document.visibilityState!=='hidden') requestRefresh(0); },30000);
+  document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible') requestRefresh(0); });
+  window.addEventListener('online',()=>requestRefresh(0));
+  window.addEventListener('focus',()=>{if(current) requestRefresh(0);});
 }
 // ================================================================
 
