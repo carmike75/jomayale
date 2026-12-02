@@ -101,8 +101,12 @@
     <label for="userSelect">Who is logging in?</label>
     <select id="userSelect" class="field"></select>
     <label for="pinInput">Enter your PIN</label>
-    <input id="pinInput" class="field" type="password" inputmode="numeric" placeholder="••••" maxlength="6" autocomplete="off">
-    <button class="btn" onclick="doLogin()">Log in</button>
+    <div style="display:flex;align-items:center;gap:8px">
+      <input id="pinInput" class="field" type="password" inputmode="numeric" placeholder="Enter your PIN" maxlength="6" autocomplete="off" style="flex:1;min-width:0" aria-describedby="pinHelp">
+      <button id="pinToggle" type="button" class="btn ghost small" onclick="togglePinVisibility()" aria-label="Show PIN" aria-pressed="false">Show</button>
+    </div>
+    <p id="pinHelp" class="muted" style="margin-top:5px">Enter your assigned 4–6 digit PIN.</p>
+    <button class="btn" id="loginBtn" onclick="doLogin()">Log in</button>
     <div class="err" id="loginErr"></div>
     <button id="retryCloudBtn" class="btn ghost hidden" onclick="boot()">Retry cloud connection</button>
     <div class="pinHint"><b>Accounts:</b> Choose your saved account above and enter your assigned PIN.</div>
@@ -886,20 +890,35 @@ function logAction(action){ activity.unshift({ who: current? current.name : 'Unk
 function toast(msg){ const t=document.getElementById('toast'); t.textContent=msg; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),1900); }
 
 function fillUserSelect(){ document.getElementById('userSelect').innerHTML = people.map(p=>`<option value="${p.name}">${p.name}</option>`).join(''); }
+let loginInProgress=false;
+function normalizeLoginPin(value){ return String(value??'').normalize('NFKC').trim(); }
+function togglePinVisibility(){
+  const field=document.getElementById('pinInput');
+  const toggle=document.getElementById('pinToggle');
+  const showing=field.type==='password';
+  field.type=showing?'text':'password';
+  toggle.textContent=showing?'Hide':'Show';
+  toggle.setAttribute('aria-label',showing?'Hide PIN':'Show PIN');
+  toggle.setAttribute('aria-pressed',String(showing));
+  field.focus();
+}
 async function doLogin(){
+  if(loginInProgress) return;
   const name=document.getElementById('userSelect').value;
-  const pin=document.getElementById('pinInput').value.trim();
+  const field=document.getElementById('pinInput');
+  const pin=normalizeLoginPin(field.value);
   const err=document.getElementById('loginErr');
   const person=people.find(p=>p.name===name);
   if(!cloudReady){ err.textContent='Cloud unavailable. Retry the connection first.'; return; }
   if(!person){ err.textContent='Please choose a user.'; return; }
+  if(!/^\d{4,6}$/.test(pin)){ err.textContent='Please enter your 4–6 digit PIN.'; field.focus(); return; }
   // Lockout check — the owner account is exempt (no one above them to unlock it)
   if(person.role!=='owner' && person.lockedUntil && new Date(person.lockedUntil) > new Date()){
     const mins=Math.max(1, Math.ceil((new Date(person.lockedUntil)-new Date())/60000));
     err.textContent=`Too many wrong PINs. Try again in ${mins} minute(s), or ask the owner to unlock you.`;
     return;
   }
-  if(pin!==person.pin){
+  if(pin!==normalizeLoginPin(person.pin)){
     if(person.role!=='owner'){
       person.failedAttempts=(person.failedAttempts||0)+1;
       if(person.failedAttempts>=5){
@@ -912,9 +931,13 @@ async function doLogin(){
     } else {
       err.textContent='Wrong PIN. Try again.';
     }
+    field.focus(); field.select();
     return;
   }
   // Correct PIN — clear any lockout state
+  loginInProgress=true;
+  const loginButton=document.getElementById('loginBtn');loginButton.disabled=true;loginButton.textContent='Logging in…';
+  try{
   person.failedAttempts=0; person.lockedUntil=null;
   await persist('people');
   current=person; err.textContent=''; document.getElementById('pinInput').value='';
@@ -923,6 +946,7 @@ async function doLogin(){
   if(!await loadAll()){ current=null; err.textContent='Cloud unavailable. Retry the connection.'; document.getElementById('retryCloudBtn').classList.remove('hidden'); return; }
   err.textContent='';
   logAction('Logged in'); persist('activity'); showApp(); toast('Welcome, '+person.name.split(' ')[0]+'!');
+  } finally { loginInProgress=false;loginButton.disabled=false;loginButton.textContent='Log in'; }
 }
 function doLogout(){
   if(cart.length&&!confirm('You have an unsaved order. Save the draft before logging out. Discard it and log out?')) return;
@@ -2460,7 +2484,18 @@ async function boot(){
 window.addEventListener('beforeunload',e=>{
   if(syncing || syncFailed){ e.preventDefault(); e.returnValue=''; }
 });
-document.getElementById('pinInput').addEventListener('keydown',e=>{ if(e.key==='Enter') doLogin(); });
+document.getElementById('pinInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){e.preventDefault();doLogin();} });
+document.getElementById('pinInput').addEventListener('input',e=>{
+  if(e.isComposing)return;
+  const normalized=normalizeLoginPin(e.target.value);
+  if(normalized!==e.target.value)e.target.value=normalized;
+  document.getElementById('loginErr').textContent='';
+});
+document.getElementById('userSelect').addEventListener('change',()=>{
+  document.getElementById('pinInput').value='';
+  document.getElementById('loginErr').textContent='';
+  document.getElementById('pinInput').focus();
+});
 boot();
 </script>
 </body>
