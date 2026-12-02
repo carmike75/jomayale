@@ -216,18 +216,23 @@
         <div style="display:flex;justify-content:space-between;align-items:center">
           <b>Subtotal</b><b id="cartSubtotal">₱0</b>
         </div>
+        <div id="customerDiscountOffer" class="hidden" style="margin-top:10px;padding:10px;background:var(--soft);border-radius:9px">
+          <b id="customerDiscountTitle">Special customer discount</b>
+          <p id="customerDiscountHint" class="muted" style="margin:5px 0"></p>
+          <button id="applyCustomerDiscountBtn" class="btn ghost small" type="button" onclick="applyCustomerDiscount()">Apply special discount</button>
+        </div>
         <label for="orderDiscountValue">Bulk order discount <span class="muted">(optional)</span></label>
         <div style="display:flex;gap:8px;align-items:center">
           <select id="orderDiscountType" class="field" aria-label="Discount type" style="width:105px;flex-shrink:0" onchange="changeOrderDiscountType()">
             <option value="peso">₱ Off</option>
             <option value="percent">% Off</option>
           </select>
-          <input id="orderDiscountValue" class="field" type="number" inputmode="decimal" min="0" step="1" placeholder="0" style="min-width:0;flex:1" oninput="updateOrderDiscount()">
+          <input id="orderDiscountValue" class="field" type="number" inputmode="decimal" min="0" step="1" placeholder="0" style="min-width:0;flex:1" oninput="appliedSpecialRule=null; updateOrderDiscount()">
           <button class="btn ghost small" type="button" onclick="resetOrderDiscount(); updateOrderDiscount()">Clear</button>
         </div>
         <div style="display:flex;justify-content:space-between;margin-top:8px"><span>Discount applied</span><b id="cartDiscountAmount" style="color:var(--danger)">₱0</b></div>
         <div id="orderDiscountError" class="err" role="alert" style="text-align:left;min-height:0;margin-top:4px"></div>
-        <p class="muted" style="margin-top:5px">Extra discount on this order only, after existing product promos. Rounded to the nearest peso.</p>
+        <p class="muted" style="margin-top:5px">Apply a saved customer rule or enter a one-time discount, after existing product promos. Discounts do not stack with each other. Rounded to the nearest peso.</p>
       </div>
       <div id="cartTotalRow" class="hidden" style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;padding-top:12px;border-top:2px solid var(--line)">
         <b>Order total (after discount)</b><b class="amount" id="cartTotal">₱0</b>
@@ -506,6 +511,7 @@ const WALKIN_ROUTE='__walkin__';
 function customerRouteLabel(route){ return route===WALKIN_ROUTE?'Walk-in (warehouse)':route||'Unassigned'; }
 let editingTruck = -1;
 let promoType = 'discount';
+let appliedSpecialRule=null;
 let cart = [];
 let cartStore = '';
 let recoveredDraft=false;
@@ -656,7 +662,7 @@ function rowsToPeople(r){ return r.map(x=>({id:x.id, name:x.name, role:x.role, p
 function rowsToTrucks(r){ return r.map(x=>({id:x.id, name:x.name, driver:x.driver||'', agent:x.agent||'', assistant:x.assistant||'', route:x.route||''})); }
 function rowsToLoads(r){ return r.map(x=>({id:x.id, truck:x.truck, day:x.day, product:x.product, loaded:Number(x.loaded), returned:Number(x.returned)})); }
 function rowsToVerif(r){ return r.map(x=>({id:x.id, truck:x.truck, day:x.day, by:x.verified_by, time:x.verified_at})); }
-function rowsToStores(r){ return r.map(x=>({id:x.id,name:x.name, truck:x.truck||''})); }
+function rowsToStores(r){ return r.map(x=>({id:x.id,name:x.name, truck:x.truck||'',bulkKind:x.bulk_discount_kind||null,bulkValue:x.bulk_discount_value==null?null:Number(x.bulk_discount_value),bulkMin:x.bulk_discount_min_cases==null?null:Number(x.bulk_discount_min_cases)})); }
 function rowsToActivity(r){ return r.map(x=>({id:x.id, who:x.who, action:x.action, time:x.time_str, day:x.day})); }
 function rowsToPromos(r){ return r.map(x=>({id:x.id, product:x.product, kind:x.kind, amount:Number(x.amount), buy:Number(x.buy), get:Number(x.get), note:x.note||''})); }
 function rowsToSales(r){ return r.map(x=>({id:x.id, orderId:x.order_id, type:x.type, store:x.store, product:x.product,
@@ -672,7 +678,7 @@ const tableSpecs={
   trucks:[()=>trucks,rowsToTrucks,t=>({name:t.name,driver:t.driver,agent:t.agent,assistant:t.assistant,route:t.route})],
   loads:[()=>loads,rowsToLoads,l=>({truck:l.truck,day:l.day,product:l.product,loaded:l.loaded,returned:l.returned})],
   verifications:[()=>verifications,rowsToVerif,v=>({truck:v.truck,day:v.day,verified_by:v.by,verified_at:v.time})],
-  stores:[()=>stores,rowsToStores,s=>({name:s.name,truck:s.truck||null})],
+  stores:[()=>stores,rowsToStores,s=>({name:s.name,truck:s.truck||null,bulk_discount_kind:s.bulkKind||null,bulk_discount_value:s.bulkValue??null,bulk_discount_min_cases:s.bulkMin??null})],
   activity:[()=>activity,rowsToActivity,a=>({who:a.who,action:a.action,time_str:a.time,day:a.day})],
   promos:[()=>promos,rowsToPromos,p=>({product:p.product,kind:p.kind,amount:p.amount||0,buy:p.buy||0,get:p.get||0,note:p.note||''})],
   sales:[()=>sales,rowsToSales,s=>({order_id:s.orderId,type:s.type,store:s.store,product:s.product,qty:s.qty,free_cases:s.freeCases||0,amount:s.amount,unit_price:s.unitPrice,truck:s.truck,agent:s.agent,receiver:s.receiver,promo:s.promo,by_name:s.by,time_str:s.time,day:s.day,order_total:s.orderTotal||0,paid:s.paid||0,balance:s.balance||0,collected_old:s.collectedOld||0,archived:!!s.archived})]
@@ -1594,17 +1600,56 @@ function setPayMode(m){
 // Order discount is separate from per-case promos. Keep money in integer
 // cents for calculations; use whole peso allocations when all prices are whole.
 function cartSubtotalAmount(){ return Math.round(cart.reduce((a,c)=>a+c.amount,0)*100)/100; }
+function customerDiscountRule(){
+  const store=stores.find(s=>s.name===cartStore);
+  if(!store||!store.bulkKind||!(store.bulkValue>0)||!(store.bulkMin>0)) return null;
+  return {name:store.name,kind:store.bulkKind,value:store.bulkValue,min:store.bulkMin};
+}
+function bulkCaseCount(){ return cart.reduce((n,l)=>n+Number(l.qty||0),0); }
+function ruleText(r){ return (r.kind==='percent'?r.value+'% off':peso(r.value)+' off')+' · '+r.min+' cases minimum'; }
+function ruleKey(r){return r?JSON.stringify(r):null;}
+function specialDiscountProblem(){
+  if(!appliedSpecialRule) return '';
+  const currentRule=customerDiscountRule();
+  if(ruleKey(currentRule)!==appliedSpecialRule) return 'The saved customer discount changed. Clear or reapply the current rule.';
+  if(bulkCaseCount()<currentRule.min) return 'This order no longer meets the minimum case quantity. Clear the special discount or add cases.';
+  return '';
+}
+function renderCustomerDiscountOffer(){
+  const offer=document.getElementById('customerDiscountOffer');
+  const rule=customerDiscountRule();
+  offer.classList.toggle('hidden',!rule);
+  if(!rule) return;
+  const cases=bulkCaseCount(), qualified=cases>=rule.min;
+  const applied=appliedSpecialRule===ruleKey(rule)&&qualified;
+  document.getElementById('customerDiscountTitle').textContent='Special customer: '+rule.name;
+  document.getElementById('customerDiscountHint').textContent=ruleText(rule)+' · '+cases+' case(s) in this order. '+(qualified?(applied?'Applied':'Qualifies'):'Add '+(rule.min-cases)+' more case(s) to qualify');
+  const btn=document.getElementById('applyCustomerDiscountBtn');
+  btn.disabled=!qualified||applied;
+  btn.textContent=applied?'Special discount applied':'Apply special discount';
+}
+function applyCustomerDiscount(){
+  const rule=customerDiscountRule();
+  if(!rule||bulkCaseCount()<rule.min){ toast('This order does not qualify yet'); return; }
+  const input=document.getElementById('orderDiscountValue');
+  if(Number(input.value)>0&&!appliedSpecialRule&&!confirm('Replace the current manual bulk discount with the saved customer discount?')) return;
+  document.getElementById('orderDiscountType').value=rule.kind;
+  input.step=rule.kind==='percent'?'0.01':'1';
+  input.value=String(rule.value);
+  appliedSpecialRule=ruleKey(rule);
+  updateOrderDiscount();
+}
 function orderDiscountDetails(){
   const subtotal=cartSubtotalAmount();
   const input=document.getElementById('orderDiscountValue');
   const mode=document.getElementById('orderDiscountType').value;
   const value=input.value==='' ? 0 : Number(input.value);
-  let error='';
-  if(input.validity.badInput || !Number.isFinite(value) || value<0){
+  let error=specialDiscountProblem();
+  if(!error && (input.validity.badInput || !Number.isFinite(value) || value<0)){
     error='Enter a valid non-negative discount.';
-  } else if(mode==='percent' && value>=100){
+  } else if(!error && mode==='percent' && value>=100){
     error='Percentage discount must be below 100%.';
-  } else if(mode==='peso' && !Number.isInteger(value)){
+  } else if(!error && mode==='peso' && !Number.isInteger(value)){
     error='Enter a whole peso discount.';
   }
   const discount=error ? 0 : Math.round(mode==='percent' ? subtotal*value/100 : value);
@@ -1612,21 +1657,24 @@ function orderDiscountDetails(){
     error='Discount must be less than the subtotal.';
   }
   return {subtotal, discount:error?0:discount,
-    total:Math.round((subtotal-(error?0:discount))*100)/100, error};
+    total:Math.round((subtotal-(error?0:discount))*100)/100, error,special:!!appliedSpecialRule&&!error};
 }
 function cartTotalAmount(){ return orderDiscountDetails().total; }
 function resetOrderDiscount(){
+  appliedSpecialRule=null;
   document.getElementById('orderDiscountType').value='peso';
   const input=document.getElementById('orderDiscountValue');
   input.value=''; input.step='1';
 }
 function changeOrderDiscountType(){
+  appliedSpecialRule=null;
   const input=document.getElementById('orderDiscountValue');
   input.value='';
   input.step=document.getElementById('orderDiscountType').value==='percent'?'0.01':'1';
   updateOrderDiscount();
 }
 function updateOrderDiscount(){
+  renderCustomerDiscountOffer();
   const d=orderDiscountDetails();
   document.getElementById('cartSubtotal').textContent=peso(d.subtotal);
   document.getElementById('cartDiscountAmount').textContent=d.discount? '−'+peso(d.discount):peso(0);
@@ -1738,7 +1786,7 @@ async function completeOrder(){
     payNote = balance>0 ? ` — paid ${peso(paidNow)}, balance ${peso(balance)}` : ` — paid in full`;
     if(collectedOld>0) payNote += `, +${peso(collectedOld)} old balance`;
   }
-  const discountNote=discountDetails.discount>0 ? ` (subtotal ${peso(discountDetails.subtotal)}, bulk discount ${peso(discountDetails.discount)})`:'';
+  const discountNote=discountDetails.discount>0 ? ` (subtotal ${peso(discountDetails.subtotal)},  ${discountDetails.special?'special customer bulk discount':'bulk discount'} ${peso(discountDetails.discount)})`:'';
   logAction(`Completed order for ${store} — ${cart.length} item(s), ${peso(orderTotal)}${discountNote} — ${tag}, money to ${receiver}${payNote}`);
   cart=[]; cartStore=''; recoveredDraft=false; resetOrderDiscount();
   document.getElementById('storePicker').value='';
@@ -1855,6 +1903,7 @@ function renderStoreRoutes(){
   if(!stores.length){ el.innerHTML='<div class="empty">No customers saved yet — add one from the Sales tab.</div>'; return; }
   const canEdit = current && (current.role==='owner' || current.role==='staff');
   const sorted=[...stores].sort((a,b)=>a.name.localeCompare(b.name));
+  const owner=current&&current.role==='owner';
   el.innerHTML = sorted.map(s=>{
     const idx=stores.indexOf(s);
     if(!canEdit){
@@ -1863,10 +1912,40 @@ function renderStoreRoutes(){
     const missing=s.truck&&s.truck!==WALKIN_ROUTE&&!trucks.some(t=>t.name===s.truck);
     const opts=`<option value="" ${!s.truck?'selected':''}>Unassigned</option><option value="${WALKIN_ROUTE}" ${s.truck===WALKIN_ROUTE?'selected':''}>Walk-in (warehouse)</option>`+(missing?`<option value="${s.truck}" selected disabled>${s.truck} (route needs verification)</option>`:'')+trucks.map(t=>`<option value="${t.name}" ${s.truck===t.name?'selected':''}>${t.name}${t.agent?' — '+t.agent:''}</option>`).join('');
     return `<div class="listItem">
-      <div style="flex:1"><b>${s.name}</b></div>
+      <div style="flex:1;min-width:0"><b>${s.name}</b>
+        ${s.bulkKind?'<div class="muted" style="color:var(--brand);margin-top:4px">Special: '+ruleText({kind:s.bulkKind,value:s.bulkValue,min:s.bulkMin})+'</div>':''}
+        ${owner?`<button type="button" class="btn ghost small" style="margin-top:5px" onclick="configureCustomerDiscount(${idx})">${s.bulkKind?'Edit special discount':'Set special discount'}</button>`:''}
+      </div>
       <select class="field" style="flex:1;max-width:220px" onchange="reassignStoreRoute(${idx}, this.value)">${opts}</select>
     </div>`;
   }).join('');
+}
+async function configureCustomerDiscount(idx){
+  if(!current||current.role!=='owner'){ toast('Only the owner can set special discounts'); return; }
+  if(!cloudReady||syncFailed){toast('Cloud not ready. Reconnect first.');return;}
+  const s=stores[idx]; if(!s) return;
+  const kind=prompt('Special bulk discount for '+s.name+'\n\n1 = Fixed peso amount off\n2 = Percentage off\n0 = Remove saved special discount',s.bulkKind==='percent'?'2':s.bulkKind==='peso'?'1':'');
+  if(kind===null) return;
+  let type=null,value=null,min=null;
+  if(kind.trim()==='0'){
+    if(!s.bulkKind){toast('No saved discount to remove');return;}
+    if(!confirm('Remove the saved special discount for '+s.name+'?'))return;
+  }else{
+    if(!['1','2'].includes(kind.trim())){toast('Choose 1, 2 or 0');return;}
+    type=kind.trim()==='1'?'peso':'percent';
+    const raw=prompt(type==='peso'?'Enter fixed peso discount per qualifying order (e.g. 1000)':'Enter percentage off per qualifying order (e.g. 5)',s.bulkKind===type?String(s.bulkValue):'');
+    if(raw===null)return;
+    value=Number(raw);
+    if(!Number.isFinite(value)||value<=0||(type==='peso'&&!Number.isInteger(value))||(type==='percent'&&(value>=100||Math.abs(value*100-Math.round(value*100))>0.00001))){toast('Enter a valid positive discount');return;}
+    const n=prompt('Minimum paid cases in a single bulk order',s.bulkMin==null?'50':String(s.bulkMin));
+    if(n===null)return;
+    min=Number(n);
+    if(!Number.isSafeInteger(min)||min<1||min>2147483647){toast('Enter a valid positive whole case quantity');return;}
+  }
+  s.bulkKind=type;s.bulkValue=value;s.bulkMin=min;
+  logAction(type?'Set special bulk discount for '+s.name+': '+ruleText({kind:type,value,min}):'Removed special bulk discount for '+s.name);
+  const saved=await persist(['stores','activity']);
+  renderAll(); toast(saved?'Customer discount saved':'Discount not fully saved; see cloud warning');
 }
 function reassignStoreRoute(idx, truckName){
   if(!current || (current.role!=='owner' && current.role!=='staff')){ toast('Only the owner or cashier can reassign routes'); return; }
